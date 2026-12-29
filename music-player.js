@@ -119,6 +119,211 @@
     }
   }
 
+  // ========== 钢琴采样 ==========
+  // 采样文件位于 piano-samples/，相邻文件的音高相差三个半音。
+  var PIANO_SAMPLE_BASE_MIDI = 21;
+  var PIANO_SAMPLE_STEP = 3;
+  var PIANO_SAMPLE_COUNT = 30;
+  var PIANO_SAMPLE_URL = 'piano-samples/';
+  var PIANO_SAMPLE_NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+
+  var pianoSampleBuffers = {};
+  var pianoSamplePromises = {};
+  var pianoSampleFailures = {};
+  var pianoSampleDecodeContext = null;
+
+  function pianoSampleMidiAt(index) {
+    return PIANO_SAMPLE_BASE_MIDI + index * PIANO_SAMPLE_STEP;
+  }
+
+  function pianoSampleMidiForTarget(targetMidi) {
+    var index = Math.round((targetMidi - PIANO_SAMPLE_BASE_MIDI) / PIANO_SAMPLE_STEP);
+    if (index < 0) index = 0;
+    if (index >= PIANO_SAMPLE_COUNT) index = PIANO_SAMPLE_COUNT - 1;
+    return pianoSampleMidiAt(index);
+  }
+
+  function pianoSampleFileName(sampleMidi) {
+    var name = PIANO_SAMPLE_NOTE_NAMES[sampleMidi % 12];
+    var octave = Math.floor(sampleMidi / 12) - 1;
+    return name.replace('#', 's') + octave + '.mp3';
+  }
+
+  function getPianoSampleDecodeContext() {
+    if (pianoSampleDecodeContext) return pianoSampleDecodeContext;
+    var OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    var AudioCtx = window.AudioContext || window.webkitAudioContext;
+    try {
+      if (OfflineCtx) {
+        pianoSampleDecodeContext = new OfflineCtx(1, 1, 44100);
+      } else if (AudioCtx) {
+        pianoSampleDecodeContext = new AudioCtx();
+      }
+    } catch (e) {
+      pianoSampleDecodeContext = null;
+    }
+    return pianoSampleDecodeContext;
+  }
+
+  function decodePianoSampleData(context, data) {
+    return new Promise(function(resolve, reject) {
+      var settled = false;
+      function succeed(buffer) {
+        if (settled) return;
+        settled = true;
+        resolve(buffer);
+      }
+      function fail(error) {
+        if (settled) return;
+        settled = true;
+        reject(error);
+      }
+      try {
+        var result = context.decodeAudioData(data, succeed, fail);
+        if (result && typeof result.then === 'function') {
+          result.then(succeed, fail);
+        }
+      } catch (e) {
+        fail(e);
+      }
+    });
+  }
+
+  function loadPianoSample(sampleMidi) {
+    if (pianoSampleBuffers[sampleMidi]) {
+      return Promise.resolve(pianoSampleBuffers[sampleMidi]);
+    }
+    if (typeof fetch !== 'function') {
+      pianoSampleFailures[sampleMidi] = true;
+      return Promise.resolve(null);
+    }
+    if (pianoSampleFailures[sampleMidi]) {
+      return Promise.resolve(null);
+    }
+    if (pianoSamplePromises[sampleMidi]) {
+      return pianoSamplePromises[sampleMidi];
+    }
+
+    var context = getPianoSampleDecodeContext();
+    if (!context) {
+      pianoSampleFailures[sampleMidi] = true;
+      return Promise.resolve(null);
+    }
+
+    var url = PIANO_SAMPLE_URL + pianoSampleFileName(sampleMidi);
+    var promise = fetch(url)
+      .then(function(response) {
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return response.arrayBuffer();
+      })
+      .then(function(data) {
+        return decodePianoSampleData(context, data);
+      })
+      .then(function(buffer) {
+        pianoSampleBuffers[sampleMidi] = buffer;
+        return buffer;
+      })
+      .catch(function(error) {
+        pianoSampleFailures[sampleMidi] = true;
+        if (window.console) console.warn('钢琴采样加载失败: ' + url, error);
+        return null;
+      });
+
+    pianoSamplePromises[sampleMidi] = promise;
+    return promise;
+  }
+
+  function ensurePianoSamples(targetMidis) {
+    var sampleMidis = {};
+    for (var i = 0; i < targetMidis.length; i++) {
+      var target = targetMidis[i];
+      if (typeof target !== 'number' || !isFinite(target)) continue;
+      sampleMidis[pianoSampleMidiForTarget(target)] = true;
+    }
+    var promises = [];
+    for (var key in sampleMidis) {
+      if (Object.prototype.hasOwnProperty.call(sampleMidis, key)) {
+        promises.push(loadPianoSample(parseInt(key, 10)));
+      }
+    }
+    return Promise.all(promises);
+  }
+
+  function collectTargetMidisFromScore(score) {
+    var targets = [];
+    var edo = score.edo || 12;
+    for (var p = 0; p < score.parts.length; p++) {
+      var part = score.parts[p];
+      for (var v = 0; v < part.voices.length; v++) {
+        var voice = part.voices[v];
+        for (var e = 0; e < voice.length; e++) {
+          var evt = voice[e];
+          if (evt.type === 'note') {
+            targets.push(edo === 19 ? 60 + evt.midi * 12 / 19 : evt.midi);
+          } else if (evt.type === 'chord') {
+            for (var n = 0; n < evt.notes.length; n++) {
+              targets.push(edo === 19 ? 60 + evt.notes[n].midi * 12 / 19 : evt.notes[n].midi);
+            }
+          }
+        }
+      }
+    }
+    return targets;
+  }
+
+  function createPianoSampleVoice(audioContext, targetMidi, startTime, durationSec, destination, level) {
+    var sampleMidi = pianoSampleMidiForTarget(targetMidi);
+    var buffer = pianoSampleBuffers[sampleMidi];
+    if (!buffer) return null;
+
+    var source = audioContext.createBufferSource();
+    source.buffer = buffer;
+    source.playbackRate.value = Math.pow(2, (targetMidi - sampleMidi) / 12);
+
+    var gainNode = audioContext.createGain();
+    var gainLevel = (typeof level === 'number') ? level : 0.9;
+    var attack = 0.005;
+    var noteEnd = startTime + Math.max(durationSec, 0.01);
+    var releaseTime = Math.min(0.15, Math.max(0.03, durationSec * 0.25));
+    var releaseStart = Math.max(startTime + attack, noteEnd - releaseTime);
+
+    gainNode.gain.setValueAtTime(0, startTime);
+    gainNode.gain.linearRampToValueAtTime(gainLevel, startTime + attack);
+    if (releaseStart > startTime + attack) {
+      gainNode.gain.setValueAtTime(gainLevel, releaseStart);
+    }
+    gainNode.gain.linearRampToValueAtTime(0.0001, releaseStart + releaseTime);
+
+    source.connect(gainNode);
+    gainNode.connect(destination);
+    source.start(startTime);
+    source.stop(releaseStart + releaseTime + 0.02);
+
+    return { source: source, gainNode: gainNode };
+  }
+
+  function playPianoSamplePreview(audioContext, targetMidi, destination, level, durationSec) {
+    var voice = createPianoSampleVoice(audioContext, targetMidi, audioContext.currentTime, durationSec, destination, level);
+    if (voice) return true;
+    if (!pianoSampleFailures[pianoSampleMidiForTarget(targetMidi)]) {
+      ensurePianoSamples([targetMidi]);
+    }
+    return false;
+  }
+
+  window.PianoSampler = {
+    ensureLoaded: ensurePianoSamples,
+    createVoice: createPianoSampleVoice,
+    playPreview: playPianoSamplePreview,
+    nearestSampleMidi: pianoSampleMidiForTarget,
+    isReady: function(targetMidi) {
+      return !!pianoSampleBuffers[pianoSampleMidiForTarget(targetMidi)];
+    },
+    isFailed: function(targetMidi) {
+      return !!pianoSampleFailures[pianoSampleMidiForTarget(targetMidi)];
+    }
+  };
+
   // Main parser function
   function parseMusic(code) {
     var lines = code.split('\n');
@@ -684,6 +889,38 @@
   };
 
   AudioPlayer.prototype.scheduleNote = function(midi, startTime, durationSec) {
+    var edo = this.score.edo || 12;
+    var targetMidi = edo === 19 ? 60 + midi * 12 / 19 : midi;
+    var sampleVoice = null;
+    if (window.PianoSampler) {
+      sampleVoice = window.PianoSampler.createVoice(this.audioCtx, targetMidi, startTime, durationSec, this.gainNode, 0.9);
+    }
+    if (sampleVoice) {
+      this.scheduledEvents.push(sampleVoice);
+    } else {
+      this.scheduleSynthNote(midi, startTime, durationSec);
+    }
+
+    // 高亮钢琴按键 - 检查播放状态，传入当前generation防止残留
+    var self = this;
+    if (typeof window.highlightPianoKey === 'function' && this.isPlaying) {
+      var now = this.audioCtx.currentTime;
+      var delay = (startTime - now) * 1000;
+      var currentGeneration = pianoHighlightGeneration;
+      if (delay <= 0) {
+        window.highlightPianoKey(midi, durationSec, currentGeneration);
+      } else {
+        setTimeout(function() {
+          // 再次检查播放状态和世代
+          if (self.isPlaying && pianoHighlightGeneration === currentGeneration) {
+            window.highlightPianoKey(midi, durationSec, currentGeneration);
+          }
+        }, delay);
+      }
+    }
+  };
+
+  AudioPlayer.prototype.scheduleSynthNote = function(midi, startTime, durationSec) {
     var freq = edoToFreq(midi, this.score.edo || 12);
     if (!freq) return;
 
@@ -732,24 +969,6 @@
     osc2.start(startTime);
     osc2.stop(startTime + durationSec);
 
-    // 高亮钢琴按键 - 检查播放状态，传入当前generation防止残留
-    var self = this;
-    if (typeof window.highlightPianoKey === 'function' && this.isPlaying) {
-      var now = this.audioCtx.currentTime;
-      var delay = (startTime - now) * 1000;
-      var currentGeneration = pianoHighlightGeneration;
-      if (delay <= 0) {
-        window.highlightPianoKey(midi, durationSec, currentGeneration);
-      } else {
-        setTimeout(function() {
-          // 再次检查播放状态和世代
-          if (self.isPlaying && pianoHighlightGeneration === currentGeneration) {
-            window.highlightPianoKey(midi, durationSec, currentGeneration);
-          }
-        }, delay);
-      }
-    }
-
     this.scheduledEvents.push({ osc: osc1, gainNode: gainNode1 });
     this.scheduledEvents.push({ osc: osc2, gainNode: gainNode2 });
   };
@@ -758,9 +977,19 @@
     for (var i = 0; i < this.scheduledEvents.length; i++) {
       var item = this.scheduledEvents[i];
       try {
-        item.osc.stop();
-        item.osc.disconnect();
-        item.gainNode.disconnect();
+        if (item.osc) item.osc.stop();
+      } catch (e) {}
+      try {
+        if (item.source) item.source.stop();
+      } catch (e) {}
+      try {
+        if (item.osc) item.osc.disconnect();
+      } catch (e) {}
+      try {
+        if (item.source) item.source.disconnect();
+      } catch (e) {}
+      try {
+        if (item.gainNode) item.gainNode.disconnect();
       } catch (e) {}
     }
     this.scheduledEvents = [];
@@ -772,33 +1001,37 @@
 
   AudioPlayer.prototype.play = function() {
     var self = this;
-    return new Promise(function(resolve) {
-      if (!self.audioCtx) {
-        self.initAudio();
-      }
-      if (self.isPlaying) {
-        resolve();
-        return;
-      }
-      // 播放前先清除所有钢琴高亮，防止残留
-      if (typeof window.clearAllPianoHighlights === 'function') {
-        window.clearAllPianoHighlights();
-      }
-      if (self.isPaused) {
-        self.audioCtx.resume().then(function() {
-          self.isPlaying = true;
-          self.isPaused = false;
-          self.schedule(self.pausedAt);
-          resolve();
-        });
-      } else {
-        self.audioCtx.resume().then(function() {
-          self.isPlaying = true;
-          self.isPaused = false;
-          self.schedule(0);
-          resolve();
-        });
-      }
+    if (!self.audioCtx) {
+      self.initAudio();
+    }
+    if (self.isPlaying) {
+      return Promise.resolve();
+    }
+    // 播放前先清除所有钢琴高亮，防止残留
+    if (typeof window.clearAllPianoHighlights === 'function') {
+      window.clearAllPianoHighlights();
+    }
+    var playFrom = self.isPaused ? self.pausedAt : 0;
+    var playToken = (self.playToken || 0) + 1;
+    self.playToken = playToken;
+
+    var resumePromise = Promise.resolve();
+    if (self.audioCtx.state === 'suspended' && self.audioCtx.resume) {
+      resumePromise = self.audioCtx.resume();
+    }
+
+    var targets = collectTargetMidisFromScore(self.score);
+
+    var samplesReady = Promise.resolve();
+    if (window.PianoSampler && targets.length > 0) {
+      samplesReady = window.PianoSampler.ensureLoaded(targets);
+    }
+
+    return Promise.all([resumePromise, samplesReady]).then(function() {
+      if (self.playToken !== playToken) return;
+      self.isPlaying = true;
+      self.isPaused = false;
+      self.schedule(playFrom);
     });
   };
 
@@ -820,6 +1053,7 @@
   };
 
   AudioPlayer.prototype.stop = function() {
+    this.playToken = (this.playToken || 0) + 1;
     if (this.audioCtx) {
       this.audioCtx.suspend();
       this.stopAllNotes();
@@ -862,6 +1096,9 @@
     processSustainPedals(score);
 
     var player = new AudioPlayer(score);
+    if (window.PianoSampler) {
+      window.PianoSampler.ensureLoaded(collectTargetMidisFromScore(score));
+    }
 
     var playerId = 'music-player-' + Math.random().toString(36).substr(2, 9);
 
@@ -1419,7 +1656,11 @@
     if (pianoAudioCtx.state === 'suspended') {
       pianoAudioCtx.resume();
     }
-    
+
+    if (window.PianoSampler && window.PianoSampler.playPreview(pianoAudioCtx, midi, pianoAudioCtx.destination, 0.9, 0.9)) {
+      return;
+    }
+
     var freq = 440 * Math.pow(2, (midi - 69) / 12);
     var now = pianoAudioCtx.currentTime;
     
@@ -1464,6 +1705,11 @@
 
     if (pianoAudioCtx.state === 'suspended') {
       pianoAudioCtx.resume();
+    }
+
+    var targetMidi = 60 + midi * 12 / 19;
+    if (window.PianoSampler && window.PianoSampler.playPreview(pianoAudioCtx, targetMidi, pianoAudioCtx.destination, 0.9, 0.9)) {
+      return;
     }
 
     var freq = edoToFreq(midi, 19); // Use 19EDO frequency calculation

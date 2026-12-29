@@ -614,6 +614,11 @@ let bpm = 120
                 pianoAudioCtx.resume();
             }
 
+            if (window.PianoSampler && window.PianoSampler.playPreview(pianoAudioCtx, midi, pianoAudioCtx.destination, 0.9, 0.9)) {
+                highlightKey(midi, 200);
+                return;
+            }
+
             const freq = 440 * Math.pow(2, (midi - 69) / 12);
             const now = pianoAudioCtx.currentTime;
 
@@ -641,6 +646,12 @@ let bpm = 120
             }
             if (pianoAudioCtx.state === 'suspended') {
                 pianoAudioCtx.resume();
+            }
+
+            const targetMidi = 60 + (midi - 38) * 12 / 19;
+            if (window.PianoSampler && window.PianoSampler.playPreview(pianoAudioCtx, targetMidi, pianoAudioCtx.destination, 0.9, 0.9)) {
+                highlightKey(midi, 200);
+                return;
             }
 
             // 19-EDO频率计算：和播放代码一样，audioMidi提高两个八度

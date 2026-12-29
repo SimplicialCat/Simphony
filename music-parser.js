@@ -103,6 +103,13 @@
     }
   }
 
+  function targetMidi12(score, midi) {
+    if ((score.edo || 12) === 19) {
+      return 60 + (midi - 38) * 12 / 19;
+    }
+    return midi;
+  }
+
   // ==================== Parser ====================
 
   function parseMusic(code) {
@@ -780,6 +787,25 @@
       }
     }
 
+    var targetMidi = targetMidi12(this.score, midi);
+    var sampleVoice = null;
+    if (window.PianoSampler) {
+      sampleVoice = window.PianoSampler.createVoice(this.audioCtx, targetMidi, startTime, durationSec, this.gainNode, 0.9);
+    }
+    if (sampleVoice) {
+      if (!this.activeOscillators) {
+        this.activeOscillators = [];
+      }
+      this.activeOscillators.push({
+        osc1: sampleVoice.source,
+        gainNode1: sampleVoice.gainNode,
+        osc2: null,
+        gainNode2: null,
+        stopTime: startTime + durationSec
+      });
+      return;
+    }
+
     var peakLevel = 0.2;
     var decayRate = 0.5;
 
@@ -847,52 +873,87 @@
       var note = this.activeOscillators[i];
       try {
         // 立即停止声音
-        note.gainNode1.gain.cancelScheduledValues(now);
-        note.gainNode1.gain.setValueAtTime(note.gainNode1.gain.value, now);
-        note.gainNode1.gain.linearRampToValueAtTime(0.001, now + 0.01);
-
-        note.gainNode2.gain.cancelScheduledValues(now);
-        note.gainNode2.gain.setValueAtTime(note.gainNode2.gain.value, now);
-        note.gainNode2.gain.linearRampToValueAtTime(0.001, now + 0.01);
-
-        note.osc1.stop(now + 0.01);
-        note.osc2.stop(now + 0.01);
-      } catch (e) {
-        // Oscillator may already be stopped
-      }
+        if (note.gainNode1) {
+          note.gainNode1.gain.cancelScheduledValues(now);
+          note.gainNode1.gain.setValueAtTime(note.gainNode1.gain.value, now);
+          note.gainNode1.gain.linearRampToValueAtTime(0.001, now + 0.01);
+        }
+      } catch (e) {}
+      try {
+        if (note.gainNode2) {
+          note.gainNode2.gain.cancelScheduledValues(now);
+          note.gainNode2.gain.setValueAtTime(note.gainNode2.gain.value, now);
+          note.gainNode2.gain.linearRampToValueAtTime(0.001, now + 0.01);
+        }
+      } catch (e) {}
+      try {
+        if (note.osc1) note.osc1.stop(now + 0.01);
+      } catch (e) {}
+      try {
+        if (note.osc2) note.osc2.stop(now + 0.01);
+      } catch (e) {}
     }
     this.activeOscillators = [];
   };
 
   AudioPlayer.prototype.play = function() {
     console.log('[AudioPlayer.play] Creating new play session');
+    var self = this;
     this.initAudio();
     if (this.audioCtx.state === 'suspended') {
       this.audioCtx.resume();
     }
 
     this.stopAllNotes();
-    this.schedule(this.pausedAt);
-    this.isPlaying = true;
-    this.isPaused = false;
+    var playToken = (this.playToken || 0) + 1;
+    this.playToken = playToken;
 
-    var player = this;
-    var checkEnd = setInterval(function() {
-      if (!player.isPlaying) {
-        clearInterval(checkEnd);
-        return;
+    var targets = [];
+    for (var p = 0; p < this.score.parts.length; p++) {
+      var part = this.score.parts[p];
+      for (var v = 0; v < part.voices.length; v++) {
+        var voice = part.voices[v];
+        for (var e = 0; e < voice.length; e++) {
+          var evt = voice[e];
+          if (evt.type === 'note') {
+            targets.push(targetMidi12(this.score, evt.midi));
+          } else if (evt.type === 'chord') {
+            for (var n = 0; n < evt.notes.length; n++) {
+              targets.push(targetMidi12(this.score, evt.notes[n].midi));
+            }
+          }
+        }
       }
-      var current = player.getCurrentTime();
-      if (current >= player.duration) {
-        player.isPlaying = false;
-        player.isPaused = false;
-        player.pausedAt = 0;
-        clearInterval(checkEnd);
-        if (player.onEnd) player.onEnd();
-      }
-    }, 100);
+    }
 
-    return Promise.resolve();
+    var ready = Promise.resolve();
+    if (window.PianoSampler && targets.length > 0) {
+      ready = window.PianoSampler.ensureLoaded(targets);
+    }
+
+    return ready.then(function() {
+      if (self.playToken !== playToken) return;
+      self.stopAllNotes();
+      self.schedule(self.pausedAt);
+      self.isPlaying = true;
+      self.isPaused = false;
+
+      var player = self;
+      var checkEnd = setInterval(function() {
+        if (!player.isPlaying) {
+          clearInterval(checkEnd);
+          return;
+        }
+        var current = player.getCurrentTime();
+        if (current >= player.duration) {
+          player.isPlaying = false;
+          player.isPaused = false;
+          player.pausedAt = 0;
+          clearInterval(checkEnd);
+          if (player.onEnd) player.onEnd();
+        }
+      }, 100);
+    });
   };
 
   AudioPlayer.prototype.pause = function() {
@@ -916,6 +977,7 @@
   };
 
   AudioPlayer.prototype.stop = function() {
+    this.playToken = (this.playToken || 0) + 1;
     this.stopAllNotes();
     this.isPlaying = false;
     this.isPaused = false;
